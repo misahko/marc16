@@ -8,7 +8,7 @@ The **MARC-16** (Minimalist Architecture for Real-time Computing) is a 16-bit re
 - **8 orthogonal instruction groups** selected by primary opcode bits `[2:0]` (`000` to `111`)
 - **45+ hardware & pseudo-instructions** covering register byte manipulations, ALU, single-cycle DSP multiplication, branches, atomic memory operations, offset loads/stores, and system control
 - **RTOS hardware acceleration**: Single-cycle Count Leading Zeros (`clz`) for $O(1)$ priority scheduling, atomic memory swap (`xchg`) for mutexes and semaphores, hardware memory protection (`MPU`), and Banked Stack Pointers (`KSP`/`USP`)
-- **Vectored Interrupt, Exception & Syscall Architecture**: 16 CPU exception / trap pointer slots at `0x0000–0x000F` (Reset, Illegal Instruction, Privilege Fault, MPU Fault), 16 hardware peripheral IRQ slots at `0x0010–0x001F` (SysTick, UART, GPIO, SPI, DMA, I2C, PWM), and 16 software trap (`syscall`) pointer slots at `0x0020–0x002F`, with hardware support for clean software nested interrupts
+- **Vectored Interrupt, Exception & Syscall Architecture**: 16 CPU exception / trap pointer slots at `0x0000–0x000F` (Reset, Illegal Instruction, Privilege Fault, MPU Data / MMIO Fault, MPU Code Fetch Fault), 16 hardware peripheral IRQ slots at `0x0010–0x001F` (SysTick, UART, GPIO, SPI, DMA, I2C, PWM), and 16 software trap (`syscall`) pointer slots at `0x0020–0x002F`, with hardware support for clean software nested interrupts
 - **Memory-Mapped I/O (MMIO)** reserved at `0xFF00–0xFFFF` for the System Timer, Interrupt Controller, Memory Protection Unit, CPU state / USP window, UART, GPIO, SPI, I2C, DMA, and PWM
 
 ---
@@ -21,8 +21,8 @@ The **MARC-16** (Minimalist Architecture for Real-time Computing) is a 16-bit re
 - Native hardware `push`/`pop` and 4-bit offset addressing (`ld`/`st`) for C stack frames and structs
 - Single-cycle 16x16 hardware multiplication (`mul`, `mulh`, `mlhu`) mapped to FPGA DSP blocks
 - Hardware pointer vector tables enabling dynamic runtime ISR, exception, and syscall registration
-- Two-level privilege model (Kernel / User) with MMIO isolation, MPU write-bounds checking, privileged-instruction traps, and `DOUBLE_FAULT` kernel panic detection
-- **Banked Stack Architecture**: Dedicated physical `r15_kernel` (`KSP`) and `r15_user` (`USP`) with automatic hardware switching and a kernel context-switch window (`CPU_USP` at `0xFF0C`)
+- Two-level privilege model (Kernel / User) with MMIO isolation, dual-region W^X MPU protection (separate execute-only Code region and read/write Data region), privileged-instruction traps, and `DOUBLE_FAULT` kernel panic detection
+- **Banked Stack Architecture**: Dedicated physical `r15_kernel` (`KSP`) and `r15_user` (`USP`) with automatic hardware switching and a kernel context-switch window (`CPU_USP` at `0xFF08`)
 
 ---
 
@@ -47,7 +47,7 @@ The **MARC-16** (Minimalist Architecture for Real-time Computing) is a 16-bit re
 | `r12` | `s4` | Saved Register 4 | Callee | Preserved across function calls |
 | `r13` | `s5` | Saved Register 5 / Thread Pointer (`tp`) | Callee | Preserved across calls; may hold current RTOS TCB pointer |
 | **`r14`** | **`lr`** | **Link Register** | Caller | Hardware return address register updated by `call` and `callr` |
-| **`r15`** | **`sp`** | **Stack Pointer** | Callee | Hardware Banked Stack Pointer: `r15_kernel` (`KSP`) when `SP_MODE == 0`, `r15_user` (`USP`) when `SP_MODE == 1` (`0xFEFF` init for `KSP`) |
+| **`r15`** | **`sp`** | **Stack Pointer** | Callee | Hardware Banked Stack Pointer: `r15_kernel` (`KSP`) when `SP_MODE == 0`, `r15_user` (`USP`) when `SP_MODE == 1` (`0xFF00` init for `KSP`) |
 
 ### Special Internal Control Registers
 - **`PC`**: 16-bit Program Counter addressing 16-bit instruction words (`0x0000–0xFFFF`).
@@ -60,14 +60,14 @@ The **MARC-16** (Minimalist Architecture for Real-time Computing) is a 16-bit re
 - **`SP_MODE`**: 1-bit Stack Pointer Mode selector in `CPU_STATUS[9]` (`0` = `KSP` active as `r15`, `1` = `USP` active as `r15`). In Kernel Mode, writing `SP_MODE` switches which stack register is active.
 - **`PSP_MODE`**: 1-bit Previous Stack Pointer Mode in `CPU_STATUS[10]`: latched from `SP_MODE` upon entering IRQ/trap/syscall, restored by `reti`.
 - **`HW_VEC_ID`**: 4-bit active hardware peripheral interrupt line (`IRQ 0..15`). Exposed in `CPU_STATUS[7:4]` (`0xFF07`).
-- **`SYS_VEC_ID`**: 4-bit active software syscall (`0..15`) or CPU exception (`1..3`). Exposed in `CPU_STATUS[14:11]` (`0xFF07`).
+- **`SYS_VEC_ID`**: 4-bit active software syscall (`0..15`) or CPU exception (`1..4`). Exposed in `CPU_STATUS[14:11]` (`0xFF07`).
 - **`KSP` (`r15_kernel`)**: 16-bit physical Kernel Stack Pointer.
 - **`USP` (`r15_user`)**: 16-bit physical User Stack Pointer.
 
 ### Reset & Trap Entry Behavior
 - **`PC`**: Hardware state machine fetches the 16-bit Reset Vector pointer from `RAM[0x0000]` and loads `PC <= RAM[0x0000]` (typically `0x0030`).
-- **`r15` (`sp` / `KSP`)**: Initialized to `0xFEFF` (top of general RAM, immediately below the `0xFF00` MMIO window).
-- **`USP`**: Uninitialized on reset (configured by the RTOS kernel via the `CPU_USP` window at `0xFF0C`, or by setting `SP_MODE = 1` and writing `r15`, before launching User tasks).
+- **`r15` (`sp` / `KSP`)**: Initialized to `0xFF00` (one word above top of general RAM `0xFEFF`; because `push` is pre-decrement, the first `push` writes to `RAM[0xFEFF]`).
+- **`USP`**: Uninitialized on reset (configured by the RTOS kernel via the `CPU_USP` window at `0xFF08`, or by setting `SP_MODE = 1` and writing `r15`, before launching User tasks).
 - **`IE`, `MODE`, `PMODE`, `PIE`, `DOUBLE_FAULT`, `SP_MODE`, `PSP_MODE`**: Cleared to `0` on reset (the CPU starts in **Kernel Mode** using `KSP` with interrupts disabled).
 - **`r0`–`r14`**: Undefined on hardware reset (software startup code clears registers if required).
 
@@ -76,10 +76,10 @@ The **MARC-16** (Minimalist Architecture for Real-time Computing) is a 16-bit re
 > - **Register-Controlled Stack Mode (`SP_MODE`)**: The active stack pointer mapped to `r15` is determined by `CPU_STATUS[9] (SP_MODE)`.
 >   - `SP_MODE == 0`: `r15` operates on `KSP` (Kernel Stack).
 >   - `SP_MODE == 1`: `r15` operates on `USP` (User Stack).
-> - **Kernel-Driven Stack Switching & `CPU_USP` Window**: In Kernel Mode (`MODE == 0`), the OS can read or write `USP` directly in a single instruction via the **`CPU_USP` (`0xFF0C`)** MMIO window while remaining on `KSP`, or switch the active `r15` bank by writing `SP_MODE` in `CPU_STATUS` (`0xFF07`) to manipulate the User Stack with native `r15` instructions (`push`, `pop`, `mov r15, rX`, `mov rX, r15`). Writes to `CPU_STATUS` are **hardware-serialized** (pipeline flush), so the new `SP_MODE` takes effect immediately for the very next instruction.
+> - **Kernel-Driven Stack Switching & `CPU_USP` Window**: In Kernel Mode (`MODE == 0`), the OS can read or write `USP` directly in a single instruction via the **`CPU_USP` (`0xFF08`)** MMIO window while remaining on `KSP`, or switch the active `r15` bank by writing `SP_MODE` in `CPU_STATUS` (`0xFF07`) to manipulate the User Stack with native `r15` instructions (`push`, `pop`, `mov r15, rX`, `mov rX, r15`). Writes to `CPU_STATUS` are **hardware-serialized** (pipeline flush), so the new `SP_MODE` takes effect immediately for the very next instruction.
 > - **User Mode Lock**: In User Mode (`MODE == 1`), `SP_MODE` is locked to `1` (`USP`), and user code cannot access or modify `CPU_STATUS` or `CPU_USP`.
 > - **Automatic Trap Banking**: Entering any IRQ, trap, or `syscall` latches `PSP_MODE <= SP_MODE` and sets `SP_MODE <= 0`, guaranteeing that handlers always execute on `KSP`. Executing `reti` restores `SP_MODE <= PSP_MODE`.
-> - Both stacks follow a **full-descending, pre-decrement** convention (`push Rs` performs `RAM[--SP] = Rs`; `pop Rd` performs `Rd = RAM[SP++]`). Initializing `KSP` at `0xFEFF` prevents collision with MMIO (`0xFF00–0xFFFF`).
+> - Both stacks follow a **full-descending, pre-decrement** convention (`push Rs` performs `RAM[--SP] = Rs`; `pop Rd` performs `Rd = RAM[SP++]`). Initializing `KSP` at `0xFF00` ensures the first `push` decrements `SP` to `0xFEFF` and writes to the top word of general RAM without colliding with MMIO (`0xFF00–0xFFFF`).
 
 > **Note on `r0` and `r14 (lr)`:** In MARC-16, `r0` is a standard read/write general-purpose register, not a hardwired zero. Register **`r14` (`lr`)** is the dedicated hardware Link Register automatically written by `call` and `callr`. Leaf functions can return in a single cycle via `jr r14` (`ret`), while non-leaf functions save `r14` onto the stack via `push r14`.
 
@@ -94,7 +94,7 @@ Address      Size     Usage & Dynamic Growth Behavior
 0xFFFF +------------+  --------------------------------------------------
        | MMIO / I/O |  256 words: TIMER, IRQ_CTRL, MPU, UART, GPIO, SPI, I2C, DMA, PWM (0xFF00..0xFFFF)
 0xFF00 +------------+  --------------------------------------------------
-       |   STACK    |  Stack top: SP (r15) initialized to 0xFEFF
+       |   STACK    |  Stack top: SP (r15) initialized to 0xFF00 (first push -> 0xFEFF)
        |     │      |  Stack grows DOWNWARD: push rX, local stack frames
        |     ▼      |  
        |            |  ══════════════════════════════════════════════════
@@ -144,8 +144,9 @@ Exceptions are synchronous events triggered directly by the CPU pipeline during 
 | **Vector 0** | `0x0000` | **Reset** | Initial CPU boot entry point (default `0x0030`) |
 | **Vector 1** | `0x0001` | **Illegal Instruction** | Undefined opcode `[2:0]`, invalid `op5` selector, or malformed instruction encoding |
 | **Vector 2** | `0x0002` | **Privilege Fault** | Attempt to execute `ei`, `di`, `reti`, `wfi` in User Mode (`MODE == 1`) |
-| **Vector 3** | `0x0003` | **MPU / MMIO Fault** | User Mode PC out of bounds, RAM write violation, or MMIO window access (`0xFF00–0xFFFF`) |
-| **Vectors 4–15** | `0x0004–0x000F` | *Reserved* | Reserved for future CPU system traps |
+| **Vector 3** | `0x0003` | **MPU Data / MMIO Fault** | User Mode MMIO window access (`0xFF00–0xFFFF`) or RAM write (`st`, `push`, `xchg`) outside `[MPU_DATA_BASE .. MPU_DATA_LIMIT]` when `MPU_CTRL[0] == 1` |
+| **Vector 4** | `0x0004` | **MPU Code Fetch Fault** | User Mode instruction fetch (`PC >= 0xFF00`, or `PC` outside `[MPU_CODE_BASE .. MPU_CODE_LIMIT]` when `MPU_CTRL[1] == 1`) |
+| **Vectors 5–15** | `0x0005–0x000F` | *Reserved* | Reserved for future CPU system traps |
 
 > **Exception Entry Behavior:**
 > When an exception occurs, hardware performs:
@@ -569,19 +570,19 @@ MARC-16 implements a two-level hardware privilege architecture controlled by the
 | Mode | `MODE` Bit | Access Rights & Capabilities |
 | :--- | :---: | :--- |
 | **Kernel Mode** | `0` | **Full hardware access.** Unrestricted R/W access to all RAM (`0x0000–0xFEFF`) and MMIO (`0xFF00–0xFFFF`). MPU write bounds are bypassed. All `SYS` instructions (`ei`, `di`, `reti`, `wfi`) are permitted. Stack mode (`SP_MODE`) can be dynamically set to `0` (`KSP`) or `1` (`USP`). |
-| **User Mode** | `1` | **Restricted sandbox.** Direct MMIO reads/writes (`0xFF00–0xFFFF`) are blocked. Instruction fetch (`PC`) is bounded to `[MPU_BASE .. MPU_LIMIT]` (violation triggers **Vector 3**). RAM writes (`st`, `push`, `xchg`) are restricted to `[MPU_BASE .. MPU_LIMIT]` when `MPU_CTRL[0] == 1`. Privileged `SYS` instructions (`ei`, `di`, `reti`, `wfi`) trap to **Vector 2**. Stack pointer is locked to `USP` (`SP_MODE == 1`). |
+| **User Mode** | `1` | **Restricted sandbox.** Direct MMIO reads/writes (`0xFF00–0xFFFF`) are blocked (triggers **Vector 3**). Instruction fetch (`PC`) in MMIO (`>= 0xFF00`) or outside `[MPU_CODE_BASE .. MPU_CODE_LIMIT]` (when `MPU_CTRL[1] == 1`) triggers **Vector 4**. RAM writes (`st`, `push`, `xchg`) outside `[MPU_DATA_BASE .. MPU_DATA_LIMIT]` (when `MPU_CTRL[0] == 1`) trigger **Vector 3**. Privileged `SYS` instructions (`ei`, `di`, `reti`, `wfi`) trap to **Vector 2**. Stack pointer is locked to `USP` (`SP_MODE == 1`). |
 
 ### Banked Stack Pointers (`KSP` & `USP`) Controlled via `SP_MODE` & `CPU_USP`
 
 To guarantee complete stack isolation between unprivileged applications and the operating system kernel, MARC-16 implements **Register-Controlled Banked Stack Pointers**:
 * **Physical Register Duplication**: The CPU contains two distinct physical 16-bit stack registers:
-  * `r15_kernel` (`KSP`): Dedicated kernel stack pointer (initialized to `0xFEFF`).
+  * `r15_kernel` (`KSP`): Dedicated kernel stack pointer (initialized to `0xFF00`).
   * `r15_user` (`USP`): Dedicated user application stack pointer.
 * **Stack Mode in System Register (`CPU_STATUS[9]`)**: Mapping of the active physical register to architectural register `r15` is controlled by the **`SP_MODE`** bit:
   * `SP_MODE == 0`: `r15` routes to `KSP` (Kernel Stack).
   * `SP_MODE == 1`: `r15` routes to `USP` (User Stack).
 * **Two Clean Access Mechanisms for the Kernel (`MODE == 0`)**:
-  1. **Direct MMIO Window (`CPU_USP` at `0xFF0C`)**: The kernel can read or write `r15_user` (`USP`) directly via `ld`/`st` at `0xFF0C` while keeping `SP_MODE == 0` (`KSP` active). This is the fastest way to initialize or swap a task's stack pointer during context switches without changing `SP_MODE`.
+  1. **Direct MMIO Window (`CPU_USP` at `0xFF08`)**: The kernel can read or write `r15_user` (`USP`) directly via `ld`/`st` at `0xFF08` while keeping `SP_MODE == 0` (`KSP` active). This is the fastest way to initialize or swap a task's stack pointer during context switches without changing `SP_MODE`.
   2. **Direct Stack Mode Switching (`SP_MODE = 1` in `CPU_STATUS`)**: When the kernel wants to build or inspect a user stack frame using native `r15` instructions (`push`, `pop`, `mov r15, rX`, `mov rX, r15`), it can set `SP_MODE = 1` in `CPU_STATUS` (`0xFF07`). Writes to `CPU_STATUS` are **hardware-serialized** (triggering a 2-cycle pipeline flush), ensuring that the immediately following instruction in `ID` decodes `r15` using the updated `SP_MODE` without requiring manual `nop` padding.
 * **User Mode Protection**: When executing in User Mode (`MODE == 1`), `SP_MODE` is strictly locked to `1` (`USP`), and user code cannot access or modify `CPU_STATUS` or `CPU_USP`.
 
@@ -589,10 +590,10 @@ To guarantee complete stack isolation between unprivileged applications and the 
 
 1. **Hardware Reset**:
    * Initializes `MODE <= 0`, `PMODE <= 0`, `IE <= 0`, `PIE <= 0`, `DOUBLE_FAULT <= 0`, `SP_MODE <= 0`, and `PSP_MODE <= 0` (Kernel Mode using `KSP`).
-   * Active stack pointer is `KSP` (initialized to `0xFEFF`).
+   * Active stack pointer is `KSP` (initialized to `0xFF00`).
 
 2. **Trap / IRQ / Syscall Entry (User or Kernel → Kernel)**:
-   Whenever a hardware IRQ (`IRQ 0..15`), a synchronous CPU exception (Vectors `1..3`: Illegal Instruction, Privilege Fault, MPU Fault), or `syscall 0..15` occurs, hardware atomically executes:
+   Whenever a hardware IRQ (`IRQ 0..15`), a synchronous CPU exception (Vectors `1..4`: Illegal Instruction, Privilege Fault, MPU Data / MMIO Fault, MPU Code Fetch Fault), or `syscall 0..15` occurs, hardware atomically executes:
 
    $$IPC \leftarrow \mathrm{return{\char95}pc} \quad (\text{faulting PC for exceptions; next PC for IRQs; } \text{PC} + 1 \text{ for syscall})$$
 
@@ -600,7 +601,7 @@ To guarantee complete stack isolation between unprivileged applications and the 
 
    $$MODE \leftarrow 0 \ (\text{Kernel}), \quad IE \leftarrow 0, \quad \mathrm{SP{\char95}MODE} \leftarrow 0 \ (\text{KSP active})$$
 
-   * **Double Fault / Kernel Panic Detection**: If a synchronous CPU exception (Vectors `1..3`) occurs while the CPU is **already in Kernel Mode** (`MODE == 0`), hardware sets the **`DOUBLE_FAULT`** flag (`CPU_STATUS[8] <= 1`) indicating an unrecoverable kernel panic.
+   * **Double Fault / Kernel Panic Detection**: If a synchronous CPU exception (Vectors `1..4`) occurs while the CPU is **already in Kernel Mode** (`MODE == 0`), hardware sets the **`DOUBLE_FAULT`** flag (`CPU_STATUS[8] <= 1`) indicating an unrecoverable kernel panic.
 
 3. **Software Nested Interrupts Pattern**:
    Because `IPC`, `PMODE`, and `PIE` are single-level shadow registers, interrupt handlers that require preemption (nested interrupts) must preserve them on the kernel stack:
@@ -633,7 +634,7 @@ To guarantee complete stack isolation between unprivileged applications and the 
 
    $$PC \leftarrow IPC, \quad MODE \leftarrow PMODE, \quad IE \leftarrow PIE, \quad \mathrm{SP{\char95}MODE} \leftarrow \mathrm{PSP{\char95}MODE}$$
 
-   * To launch or switch to a User task, the RTOS scheduler writes the task's user stack pointer to **`CPU_USP` (`0xFF0C`)** (or switches `SP_MODE = 1` and writes `r15`), writes the entry address to **`CPU_IPC` (`0xFF06`)**, sets `PMODE = 1`, `PSP_MODE = 1`, and `PIE = 1` in **`CPU_STATUS` (`0xFF07`)**, and executes `reti`.
+   * To launch or switch to a User task, the RTOS scheduler writes the task's user stack pointer to **`CPU_USP` (`0xFF08`)** (or switches `SP_MODE = 1` and writes `r15`), writes the entry address to **`CPU_IPC` (`0xFF06`)**, sets `PMODE = 1`, `PSP_MODE = 1`, and `PIE = 1` in **`CPU_STATUS` (`0xFF07`)**, and executes `reti`.
    * Attempting to execute `reti` while in User Mode (`MODE == 1`) is intercepted by the decoder and triggers **Vector 2 (`Privilege Fault`)**.
 
 ---
@@ -653,7 +654,7 @@ MARC-16 maps all internal system controllers and external hardware peripherals i
 Slot 3 is officially reserved (free/unallocated) alongside slots 8..15:
 
 ```text
-0xFF00..0xFF0F (Slot 0): Timer (00-03), IRQ/Status (04-07), MPU (08-0B), CPU_USP (0C)
+0xFF00..0xFF0F (Slot 0): Timer (00-03), IRQ/CPU/USP (04-08), MPU (09-0E)
 0xFF10..0xFF1F (Slot 1): UART (10-13)
 0xFF20..0xFF2F (Slot 2): GPIO (20-23)
 0xFF30..0xFF3F (Slot 3): [RESERVED / FREE]
@@ -673,17 +674,19 @@ Slot 3 is officially reserved (free/unallocated) alongside slots 8..15:
 | `0xFF01` | `TIMER_RELOAD` | R/W | `0xFFFF` | Auto-reload period threshold (defines RTOS SysTick time slice quantum) |
 | `0xFF02` | `TIMER_CTRL` | R/W | `0x0000` | Bit 0: `EN`, Bit 1: `IRQ_EN`, Bits `[3:2]`: `PRESCALER` (`/1`, `/16`, `/64`, `/256`) |
 | `0xFF03` | `TIMER_STAT` | R/W1C | `0x0000` | Bit 0: Timer overflow interrupt pending flag (write `1` to clear) |
-| **Interrupt Controller & CPU State (`0xFF04–0xFF07`, `0xFF0C`)** |  |  |  |  |
+| **Interrupt Controller & CPU State (`0xFF04–0xFF08`)** |  |  |  |  |
 | `0xFF04` | `IRQ_MASK` | R/W | `0x0000` | 16-bit interrupt enable mask (`1` = IRQ line enabled, `0` = masked) |
 | `0xFF05` | `IRQ_PEND` | R/W1C | `0x0000` | 16-bit pending IRQ bitmap (read active IRQs; write `1` to acknowledge/clear) |
 | `0xFF06` | `CPU_IPC` | R/W | `0x0000` | Direct access to shadow `IPC` register (essential for RTOS context switching) |
 | `0xFF07` | `CPU_STATUS` | R/W | `0x0000` | Bits: `[0]`=`IE`, `[1]`=`MODE`, `[2]`=`PMODE`, `[3]`=`PIE`, `[7:4]`=`HW_VEC_ID`, `[8]`=`DOUBLE_FAULT`, `[9]`=`SP_MODE`, `[10]`=`PSP_MODE`, `[14:11]`=`SYS_VEC_ID` |
-| `0xFF0C` | `CPU_USP` | R/W | `0x0000` | Kernel mirror window to User Stack Pointer (`USP` / `r15_user`); Kernel Mode access only |
-| **Memory Protection Unit — MPU (`0xFF08–0xFF0B`)** |  |  |  |  |
-| `0xFF08` | `MPU_BASE` | R/W | `0x0000` | Lower allowed RAM write address boundary for active user task (RTOS must keep `>= 0x0030`) |
-| `0xFF09` | `MPU_LIMIT` | R/W | `0xFEFF` | Upper allowed RAM write address boundary for active user task |
-| `0xFF0A` | `MPU_CTRL` | R/W | `0x0000` | Bit 0: `MPU_EN` (`1` = enforce bounds on `st`/`push`/`xchg` while `MODE == 1`) |
-| `0xFF0B` | `MPU_FAULT_ADDR` | R | `0x0000` | Latches the offending `mem_addr` that triggered Vector 3 (`MPU / MMIO Fault`) |
+| `0xFF08` | `CPU_USP` | R/W | `0x0000` | Kernel mirror window to User Stack Pointer (`USP` / `r15_user`); Kernel Mode access only |
+| **Memory Protection Unit — MPU (`0xFF09–0xFF0E`)** |  |  |  |  |
+| `0xFF09` | `MPU_CODE_BASE` | R/W | `0x0000` | Lower boundary of execute-only code region (`PC` fetch in User Mode; keep `>= 0x0030`) |
+| `0xFF0A` | `MPU_CODE_LIMIT` | R/W | `0xFEFF` | Upper boundary of execute-only code region (`PC` fetch in User Mode) |
+| `0xFF0B` | `MPU_DATA_BASE` | R/W | `0x0000` | Lower boundary of read/write data region (RAM writes in User Mode; keep `>= 0x0030`) |
+| `0xFF0C` | `MPU_DATA_LIMIT` | R/W | `0xFEFF` | Upper boundary of read/write data region (RAM writes in User Mode) |
+| `0xFF0D` | `MPU_CTRL` | R/W | `0x0000` | Bit 0: `DATA_EN` (read/write `[MPU_DATA_BASE..MPU_DATA_LIMIT]`), Bit 1: `CODE_EN` (execute-only `[MPU_CODE_BASE..MPU_CODE_LIMIT]`) |
+| `0xFF0E` | `MPU_FAULT_ADDR` | R | `0x0000` | Latches offending `mem_addr` (Vector 3) or `PC` (Vector 4) on MPU / MMIO fault |
 | **UART Serial Controller (`0xFF10–0xFF13`)** |  |  |  |  |
 | `0xFF10` | `UART_DATA` | R/W | `0x0000` | Write `[7:0]`: transmit byte via TX; Read `[7:0]`: pop received byte from RX |
 | `0xFF11` | `UART_STATUS` | R/W1C | `0x0000` | `[0]`=`TX_BUSY`, `[1]`=`RX_READY`, `[2]`=`RX_OVERRUN` |
@@ -745,12 +748,12 @@ Provides deterministic periodic interrupts (IRQ 0 / `0x0010`) for the RTOS sched
 
 
 
-#### 2. Interrupt Controller, CPU State & Stack Window (`0xFF04–0xFF07`, `0xFF0C`)
+#### 2. Interrupt Controller, CPU State & Stack Window (`0xFF04–0xFF08`)
 
 Manages asynchronous hardware interrupt lines (`IRQ 0..15`), exposes shadow `IPC` for preemptive multitasking, and provides access to processor status and the user stack:
 
 * **`IRQ_MASK` (`0xFF04`) & `IRQ_PEND` (`0xFF05`)**: Each bit $i \in [0..15]$ corresponds to `IRQ i`. When a peripheral asserts an interrupt, bit $i$ latches to `1` in `IRQ_PEND`. If `IE == 1` and `(IRQ_PEND & IRQ_MASK) != 0`, the priority encoder selects the lowest-numbered active bit (highest priority) and vectors the CPU to `RAM[0x0010 + irq_id]`.
-* **`CPU_IPC` (`0xFF06`)**: Because MARC-16 saves the interrupted program counter in the internal `IPC` register rather than pushing it automatically, the RTOS SysTick handler performs a context switch by reading `CPU_IPC` via `ld r1, [rBase + 6]`, preserving `r1` and `r0–r14` in the outgoing task's context, saving/restoring the user stack pointer via `CPU_USP` (`[rBase + 12]`) (or switching stack mode via `CPU_STATUS[9] (SP_MODE)`), loading the incoming task's resume PC into `CPU_IPC`, and executing `reti`.
+* **`CPU_IPC` (`0xFF06`)**: Because MARC-16 saves the interrupted program counter in the internal `IPC` register rather than pushing it automatically, the RTOS SysTick handler performs a context switch by reading `CPU_IPC` via `ld r1, [rBase + 6]`, preserving `r1` and `r0–r14` in the outgoing task's context, saving/restoring the user stack pointer via `CPU_USP` (`[rBase + 8]`) (or switching stack mode via `CPU_STATUS[9] (SP_MODE)`), loading the incoming task's resume PC into `CPU_IPC`, and executing `reti`.
 * **`CPU_STATUS` (`0xFF07`)**: Processor control and status register. Writes (`st`, `xchg`) to `CPU_STATUS` are **hardware-serialized** (triggering a pipeline flush and restarting instruction fetch at `PC + 1`), guaranteeing that changes to `SP_MODE`, `MODE`, or `IE` take effect before the next instruction is fetched and decoded:
 
   | Bits | Name | Access | Reset | Description |
@@ -763,7 +766,7 @@ Manages asynchronous hardware interrupt lines (`IRQ 0..15`), exposes shadow `IPC
   | `8` | **`DOUBLE_FAULT`** | R/W1C (Kernel) | `0` | **Kernel Panic Flag**: latched to `1` if an exception/fault occurs in Kernel Mode (`MODE == 0`) |
   | `9` | **`SP_MODE`** | R/W (Kernel) | `0` | **Stack Pointer Mode**: `0` = `KSP` (`r15_kernel`) active as `r15`, `1` = `USP` (`r15_user`) active as `r15` |
   | `10` | **`PSP_MODE`** | R/W (Kernel) | `0` | **Previous Stack Pointer Mode**: latched from `SP_MODE` on trap/IRQ entry, restored by `reti` |
-  | `[14:11]` | **`SYS_VEC_ID`** | R | `0x0` | **System Vector ID**: identifier of active software syscall (`0..15`) or CPU exception (`1..3`) |
+  | `[14:11]` | **`SYS_VEC_ID`** | R | `0x0` | **System Vector ID**: identifier of active software syscall (`0..15`) or CPU exception (`1..4`) |
   | `15` | *-* | R | `0` | Reserved (read as `0`) |
 
   **State Transition Logic:**
@@ -780,19 +783,19 @@ Manages asynchronous hardware interrupt lines (`IRQ 0..15`), exposes shadow `IPC
   * **Exit via `reti` (Kernel Mode only):**
     $$PC \leftarrow IPC, \quad MODE \leftarrow PMODE, \quad IE \leftarrow PIE, \quad \mathrm{SP{\char95}MODE} \leftarrow \mathrm{PSP{\char95}MODE}$$
 
-* **`CPU_USP` (`0xFF0C`)**: User Stack Pointer MMIO mirror window (Kernel Mode only). Allows the RTOS kernel to read or write `USP` (`r15_user`) directly via `ld`/`st` while keeping `SP_MODE == 0` (`KSP`), avoiding any need to toggle `SP_MODE` when initializing or switching tasks.
+* **`CPU_USP` (`0xFF08`)**: User Stack Pointer MMIO mirror window (Kernel Mode only). Allows the RTOS kernel to read or write `USP` (`r15_user`) directly via `ld`/`st` while keeping `SP_MODE == 0` (`KSP`), avoiding any need to toggle `SP_MODE` when initializing or switching tasks.
 
-#### 3. Memory Protection Unit — MPU (`0xFF08–0xFF0B`)
+#### 3. Memory Protection Unit — MPU (`0xFF09–0xFF0E`)
 
-Isolates unprivileged User tasks (`MODE == 1`) in an RTOS so a buggy task or stack overflow cannot corrupt the kernel, vector tables, peripheral registers, or other tasks:
+Enforces memory protection in **User Mode (`MODE == 1`)** using two independent regions—an **execute-only code region** and a **read/write data region**—with separate exception vectors for code fetch vs. data/MMIO faults:
 
-* **Active Condition**: Hardware protection is enforced whenever the CPU is in **User Mode (`MODE == 1`)**. In Kernel Mode (`MODE == 0`) the CPU has unrestricted access to all memory and MMIO, without needing to clear `MPU_CTRL[0]`.
-* **Instruction Fetch Protection (IF Stage)**: In User Mode (`MODE == 1`), the fetched instruction address (`PC`) is bounded by `[MPU_BASE .. MPU_LIMIT]`: violation = $(PC < \mathrm{MPU{\char95}BASE}) \lor (PC > \mathrm{MPU{\char95}LIMIT})$. Any attempt to execute instructions outside this range (e.g. jumping to kernel vectors or unmapped RAM) suppresses fetch and traps to **Vector 3 (`MPU / MMIO Fault`)** before execution.
-* **MMIO Protection**: Any read or write (`ld`, `st`, `push`, `pop`, `xchg`) targeting `0xFF00–0xFFFF` while `MODE == 1` is unconditionally blocked and triggers **Vector 3 (`0x0003`)**.
-* **RAM Write Bounds**: When `MODE == 1` and `MPU_CTRL[0] (MPU_EN) == 1`, hardware combinational comparators check every memory write (`st`, `push`, `xchg`) against `[MPU_BASE .. MPU_LIMIT]`: violation = (mem_addr < MPU_BASE) ∨ (mem_addr > MPU_LIMIT)
-  *(Requirement: the RTOS kernel must configure `MPU_BASE >= 0x0030` so User tasks cannot overwrite the Exception (`0x0000–0x000F`), Hardware IRQ (`0x0010–0x001F`) or Syscall (`0x0020–0x002F`) vector tables.)*
-* **DMA parity**: DMA transfers marked `DMA_CTRL[6] (USER_MODE) = 1` follow the same rules (MMIO blocked, RAM writes bounded) with the kernel-latched bounds; see the DMA section. DMA violations are reported through `DMA_STATUS` and IRQ 6, not Vector 3.
-* **Fault Trap Behavior**: If a violation occurs, the write/read signal to BRAM/MMIO is suppressed in the same clock cycle, the offending address is latched into `MPU_FAULT_ADDR` (`0xFF0B`), and the CPU traps to **Vector 3 (`0x0003`)** using the standard trap entry (`IPC <= PC`, `PMODE <= 1`, `PIE <= IE`, `PSP_MODE <= SP_MODE`, `MODE <= 0`, `IE <= 0`, `SP_MODE <= 0`). Because entering Kernel Mode automatically bypasses MPU enforcement, `MPU_CTRL[0]` is **not** modified by the fault.
+* **Active Condition**: Hardware protection is enforced whenever the CPU is in **User Mode (`MODE == 1`)**. In Kernel Mode (`MODE == 0`) the CPU has unrestricted access to all memory and MMIO, without needing to clear `MPU_CTRL`.
+* **Execute-Only Code Region (IF Stage → Vector 4)**: In User Mode (`MODE == 1`), fetching from the MMIO region (`PC >= 0xFF00`) is unconditionally blocked; when `MPU_CTRL[1] (CODE_EN) == 1`, instruction fetch (`PC`) is allowed only within `[MPU_CODE_BASE .. MPU_CODE_LIMIT]`: violation = $(PC \ge \text{0xFF00}) \lor (\text{CODE{\char95}EN} \land ((PC < \mathrm{MPU{\char95}CODE{\char95}BASE}) \lor (PC > \mathrm{MPU{\char95}CODE{\char95}LIMIT})))$. Any fetch outside this region is aborted, latches `MPU_FAULT_ADDR <= PC`, and traps to **Vector 4 (`MPU Code Fetch Fault`)**.
+* **MMIO Protection (MEM Stage → Vector 3)**: Any data read or write (`ld`, `st`, `push`, `pop`, `xchg`) targeting `0xFF00–0xFFFF` while `MODE == 1` is unconditionally blocked, latches `MPU_FAULT_ADDR <= mem_addr`, and triggers **Vector 3 (`MPU Data / MMIO Fault`)**.
+* **Read/Write Data Region (MEM Stage → Vector 3)**: Data reads (`ld`, `pop`) from RAM (`0x0000–0xFEFF`) are permitted, while when `MODE == 1` and `MPU_CTRL[0] (DATA_EN) == 1`, hardware combinational comparators restrict every memory write (`st`, `push`, `xchg`) to `[MPU_DATA_BASE .. MPU_DATA_LIMIT]`: violation = $(\mathrm{mem{\char95}addr} < \mathrm{MPU{\char95}DATA{\char95}BASE}) \lor (\mathrm{mem{\char95}addr} > \mathrm{MPU{\char95}DATA{\char95}LIMIT})$. Setting disjoint `[MPU_CODE_BASE .. MPU_CODE_LIMIT]` and `[MPU_DATA_BASE .. MPU_DATA_LIMIT]` ranges ensures code cannot be modified and data memory cannot be executed.
+  *(Requirement: configure `MPU_DATA_BASE >= 0x0030` so User-mode writes cannot overwrite the Exception (`0x0000–0x000F`), Hardware IRQ (`0x0010–0x001F`), or Syscall (`0x0020–0x002F`) vector tables.)*
+* **DMA parity**: DMA transfers marked `DMA_CTRL[6] (USER_MODE) = 1` follow the same rules (MMIO blocked, RAM writes bounded by `[MPU_DATA_BASE .. MPU_DATA_LIMIT]`) with the kernel-latched bounds; see the DMA section. DMA violations are reported through `DMA_STATUS` and IRQ 6, not Vector 3.
+* **Fault Trap Behavior**: If a violation occurs, the write/read signal to BRAM/MMIO is suppressed in the same clock cycle, the offending address (`mem_addr` or `PC`) is latched into `MPU_FAULT_ADDR` (`0xFF0E`), and the CPU traps to **Vector 3 (`0x0003`)** or **Vector 4 (`0x0004`)** using the standard trap entry (`IPC <= faulting_PC`, `PMODE <= 1`, `PIE <= IE`, `PSP_MODE <= SP_MODE`, `MODE <= 0`, `IE <= 0`, `SP_MODE <= 0`). Because entering Kernel Mode automatically bypasses MPU enforcement, `MPU_CTRL` is **not** modified by the fault.
 
 #### 4. UART Serial Interface (`0xFF10–0xFF13`)
 
@@ -854,7 +857,7 @@ With the removal of `REPEAT` mode, shadow registers for base addresses are elimi
 
 * **Bit `0` (`BUSY`)** [R]: `1` — a transfer is actively running on the bus; `0` — the channel is idle.
 * **Bit `1` (`DONE`)** [R/W1C]: `1` — the transfer of `DMA_COUNT` words completed successfully. Cleared by writing `1`.
-* **Bit `2` (`ERR_MPU`)** [R/W1C]: `1` — a User-domain transfer (`USER_MODE = 1`) was **rejected at `START`** because its source or destination range touches MMIO (`0xFF00–0xFFFF`), or its destination range leaves `[MPU_BASE .. MPU_LIMIT]`. No word has been transferred and `BUSY` was never set.
+* **Bit `2` (`ERR_MPU`)** [R/W1C]: `1` — a User-domain transfer (`USER_MODE = 1`) was **rejected at `START`** because its source or destination range touches MMIO (`0xFF00–0xFFFF`), or its destination range leaves `[MPU_DATA_BASE .. MPU_DATA_LIMIT]`. No word has been transferred and `BUSY` was never set.
 * **Bit `3` (`ERR_ADDR`)** [R/W1C]: `1` — Wishbone bus error (`wb_err_i`) caused by access to a nonexistent address, such as an unmapped MMIO slot. (MARC-16 uses 16-bit word addressing, so there is no unaligned-access condition.)
 
 ##### Bus arbitration modes
@@ -890,23 +893,23 @@ The core bus arbiter controls access to Port B of the dual-port BSRAM and to the
 
 ##### Hardware protection and MPU interaction
 
-1. **Configuration privileges:** The DMA registers (`0xFF60–0xFF64`) are covered by the general MMIO barrier. Any direct access to them from a User task (`MODE == 1`) is blocked and raises **Vector 3 (`MPU / MMIO Fault`)**. DMA setup, including the `USER_MODE` bit, is performed exclusively by the kernel (`MODE == 0`) through `syscall`. A task can never set `USER_MODE = 0` for itself.
+1. **Configuration privileges:** The DMA registers (`0xFF60–0xFF64`) are covered by the general MMIO barrier. Any direct access to them from a User task (`MODE == 1`) is blocked and raises **Vector 3 (`MPU Data / MMIO Fault`)**. DMA setup, including the `USER_MODE` bit, is performed exclusively by the kernel (`MODE == 0`) through `syscall`. A task can never set `USER_MODE = 0` for itself.
 2. **Rights parity with the CPU:** A User-domain transfer (`USER_MODE = 1`) has exactly the rights of the CPU in User Mode:
 
    | Access | CPU in User Mode | DMA with `USER_MODE = 1` |
    | :--- | :--- | :--- |
    | MMIO read/write (`0xFF00–0xFFFF`) | Blocked | Blocked (source **and** destination) |
    | RAM read | Allowed | Allowed |
-   | RAM write | Only inside `[MPU_BASE .. MPU_LIMIT]` | Only inside the latched `[MPU_BASE .. MPU_LIMIT]` |
+   | RAM write | Only inside `[MPU_DATA_BASE .. MPU_DATA_LIMIT]` | Only inside the latched `[MPU_DATA_BASE .. MPU_DATA_LIMIT]` |
 
-   For a User-domain transfer the bounds check on the destination is always enforced, even if `MPU_CTRL[0] == 0`; a transfer marked as User-domain can therefore never become unrestricted by accident. As for the CPU, the kernel must keep `MPU_BASE >= 0x0030` so the vector tables stay protected.
-3. **Atomic validation at `START` (all-or-nothing):** When `START` is written with `USER_MODE = 1`, the DMA validates the **whole** transfer range before issuing the first bus cycle, and latches `MPU_BASE` and `MPU_LIMIT` into internal shadow registers (`dma_mpu_base`, `dma_mpu_limit`) in that same cycle. With `COUNT = DMA_COUNT` and the increment flags `SRC_INC`/`DST_INC`:
+   For a User-domain transfer the bounds check on the destination is always enforced, even if `MPU_CTRL[0] == 0`; a transfer marked as User-domain can therefore never become unrestricted by accident. As for the CPU, the kernel must keep `MPU_DATA_BASE >= 0x0030` so the vector tables stay protected.
+3. **Atomic validation at `START` (all-or-nothing):** When `START` is written with `USER_MODE = 1`, the DMA validates the **whole** transfer range before issuing the first bus cycle, and latches `MPU_DATA_BASE` and `MPU_DATA_LIMIT` into internal shadow registers (`dma_mpu_base`, `dma_mpu_limit`) in that same cycle. With `COUNT = DMA_COUNT` and the increment flags `SRC_INC`/`DST_INC`:
    * `src_last = SRC_INC ? SRC + COUNT - 1 : SRC` and `dst_last = DST_INC ? DST + COUNT - 1 : DST`, computed in 17 bits so address wrap-around (carry out of bit 15) counts as a violation.
    * violation_src = `src_last >= 0xFF00` ∨ carry
    * violation_dst = `dst_last >= 0xFF00` ∨ `DST < dma_mpu_base` ∨ `dst_last > dma_mpu_limit` ∨ carry
 
    If either condition holds, the transfer **does not start**: `BUSY` stays `0`, `DMA_STATUS[2]` (`ERR_MPU`) is set, no word is read or written, and `DMA_SRC`/`DMA_DST`/`DMA_COUNT` keep their programmed values. Otherwise the transfer is guaranteed to pass every protection check for its entire duration, so no protection error can occur halfway through a copy and leave a partially written buffer.
-4. **Context-switch independence:** The checks use only the values latched at `START`. Later changes of `MPU_BASE`/`MPU_LIMIT`/`MPU_CTRL` and the identity of the currently running task have no effect on a transfer in flight. Together with item 3, the outcome of a transfer is a function of its programmed parameters alone and does not depend on the timing of `SysTick` or on CPU bus activity.
+4. **Context-switch independence:** The checks use only the values latched at `START`. Later changes of `MPU_DATA_BASE`/`MPU_DATA_LIMIT`/`MPU_CTRL` and the identity of the currently running task have no effect on a transfer in flight. Together with item 3, the outcome of a transfer is a function of its programmed parameters alone and does not depend on the timing of `SysTick` or on CPU bus activity.
 5. **Error reporting is asynchronous and DMA-local:** DMA errors (`ERR_MPU`, `ERR_ADDR`) are reported only through `DMA_STATUS` and, when `DMA_CTRL[1] (IRQ_EN) == 1`, through **IRQ 6**. They never raise **Vector 3** and never write `MPU_FAULT_ADDR`, because the CPU may be running an unrelated task when the DMA fails; Vector 3 and `MPU_FAULT_ADDR` are reserved for faults of the CPU's own accesses. The kernel's IRQ 6 handler reads `DMA_STATUS` to see which transfer failed.
 6. **`START` with `DMA_COUNT == 0`:** If `DMA_COUNT == 0` at the moment `START = 1` is written, the controller does not perform any mathematical address range checks or bus accesses, immediately setting `DONE = 1`.
 7. **Kernel transfers:** With `USER_MODE = 0` none of the checks above apply, and the kernel does not need to touch `MPU_CTRL[0]`. Runtime bus errors (`wb_err_i`, for example an unmapped MMIO slot) can still occur in either domain and set `DMA_STATUS[3]` (`ERR_ADDR`).
@@ -968,7 +971,7 @@ MARC-16 executes instructions through a classic **5-stage synchronous RISC pipel
    * **Operation**: Fetches 16-bit instruction words from memory using the Program Counter (`PC`).
    * **Hardware Mapping**: Communicates through **Port A** of the internal Dual-Port BSRAM with single-cycle synchronous read latency.
    * **Flow**: Generates `PC + 1` for normal execution or latches target addresses from branch/jump or trap/vector redirection logic.
-   * **MPU User Mode Instruction Fetch Check**: In User Mode (`MODE == 1`), hardware validates `PC` against active `[MPU_BASE .. MPU_LIMIT]` bounds. If `PC < MPU_BASE` or `PC > MPU_LIMIT`, the fetch is aborted, a pipeline bubble is injected, `MPU_FAULT_ADDR <= PC`, and the core traps to **Vector 3 (`MPU / MMIO Fault`)**.
+   * **MPU User Mode Instruction Fetch Check**: In User Mode (`MODE == 1`), hardware blocks instruction fetches from MMIO (`PC >= 0xFF00`), and when `MPU_CTRL[1] (CODE_EN) == 1` validates `PC` against active `[MPU_CODE_BASE .. MPU_CODE_LIMIT]` bounds. On violation, the fetch is aborted, a pipeline bubble is injected, `MPU_FAULT_ADDR <= PC`, and the core traps to **Vector 4 (`MPU Code Fetch Fault`)**.
 
 2. **ID (Instruction Decode & Register Fetch)**:
    * **Operation**: Decodes instruction fields: opcode `[2:0]`, destination `Rd` / operand `A` `[15:12]`, source `Rs` / operand `B` `[11:8]`, and function code `op5` / offset `imm4` `[7:3]`.
@@ -984,7 +987,7 @@ MARC-16 executes instructions through a classic **5-stage synchronous RISC pipel
 4. **MEM (Memory Access & Protection Enforcement)**:
    * **Operation**: Performs data reads and writes for memory loads/stores (`ld`, `st`), stack manipulation (`push`, `pop`), and atomic swaps (`xchg`).
    * **Hardware Mapping**: Routes requests to **Port B** of the Dual-Port BSRAM (`0x0000–0xFEFF`) or across the Wishbone B4 interconnect for MMIO registers (`0xFF00–0xFFFF`).
-   * **MPU & Privilege Enforcement**: Hardware checks memory writes against active `[MPU_BASE .. MPU_LIMIT]` bounds and blocks User-mode MMIO access. Violations suppress memory writes and trigger **Vector 3 (`MPU / MMIO Fault`)**.
+   * **MPU & Privilege Enforcement**: Hardware checks memory writes against active `[MPU_DATA_BASE .. MPU_DATA_LIMIT]` bounds (when `MPU_CTRL[0] == 1`) and blocks User-mode MMIO access (`0xFF00–0xFFFF`). Violations suppress memory writes, latch `MPU_FAULT_ADDR <= mem_addr`, and trigger **Vector 3 (`MPU Data / MMIO Fault`)**.
    * **Context-Serializing `CPU_STATUS` Write**: If a store (`st`, `xchg`) writes to `CPU_STATUS` (`0xFF07`), hardware updates the status bits (`SP_MODE`, `MODE`, `IE`, etc.), flushes younger instructions in `IF`, `ID`, and `EX`, and redirects `PC` to `mem_pc + 1` so subsequent instructions are fetched and decoded under the new processor state.
    * **Atomic RMW (`xchg`) Latency**: Because `xchg Rd, [Rs]` requires two consecutive bus cycles (read phase followed by write phase) while maintaining bus lock (`wb_cyc_o = 1`), it asserts a **1-cycle hardware pipeline stall** in the `MEM` stage (freezing earlier stages `IF`, `ID`, and `EX`).
 
@@ -1098,11 +1101,11 @@ Holding `wb_cyc_o = 1` guarantees to the bus arbiter that no other Master (for e
 
 #### C. Hardware Access Error (`wb_err_i`)
 
-If a CPU Master in User Mode (`MODE == 1`) writes outside the MPU bounds (`addr < MPU_BASE` or `addr > MPU_LIMIT` while `MPU_CTRL[0] == 1`), or tries to read or write registers in the MMIO window (`0xFF00–0xFFFF`):
+If a CPU Master in User Mode (`MODE == 1`) writes outside the data MPU bounds (`addr < MPU_DATA_BASE` or `addr > MPU_DATA_LIMIT` while `MPU_CTRL[0] == 1`), or tries to read or write registers in the MMIO window (`0xFF00–0xFFFF`):
 
 1. The interconnect blocks the write `we` to memory/peripheral.
 2. Instead of `wb_ack_i`, the signal **`wb_err_i = 1`** is asserted.
-3. The processor aborts the current instruction, latches the address into `MPU_FAULT_ADDR` (`0xFF0B`), and traps to **Vector 3 (`0x0003`)**.
+3. The processor aborts the current instruction, latches the address into `MPU_FAULT_ADDR` (`0xFF0E`), and traps to **Vector 3 (`0x0003`)**.
 
 The DMA Master (M1) does not trap the CPU. Protection violations of a User-domain transfer are detected at `START` (see *Hardware protection and MPU interaction*) and reported as `DMA_STATUS[2]` (`ERR_MPU`). If `wb_err_i` is received while a transfer is running (for example an access to an unmapped MMIO slot), the channel is aborted and `DMA_STATUS[3]` (`ERR_ADDR`) is set. Both are signalled through IRQ 6 (`0x0016`) when `DMA_CTRL[1] == 1`.
 
